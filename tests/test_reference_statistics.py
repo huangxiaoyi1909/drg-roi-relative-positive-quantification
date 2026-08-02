@@ -21,6 +21,25 @@ class ReferenceStatisticsTests(unittest.TestCase):
         self.assertEqual(result.threshold, 3)
         self.assertEqual(result.positive_flags, [False, False, False])
 
+    def test_classify_excludes_rois_below_minimum_area(self):
+        result = classify([10, 100], 3, areas=[9, 10], min_area_pixels=10)
+
+        self.assertEqual(result.included_flags, [False, True])
+        self.assertEqual(result.exclusion_reasons, ["below_min_area", ""])
+
+    def test_classify_reports_when_no_rois_are_accepted(self):
+        result = classify([10], 3, areas=[9], min_area_pixels=10)
+
+        self.assertEqual(result.status, "no_accepted_rois")
+        self.assertIsNone(result.threshold)
+
+    def test_classify_reports_zero_mad_and_only_marks_values_above_center(self):
+        result = classify([5, 5, 5, 8], 3)
+
+        self.assertEqual(result.status, "zero_mad")
+        self.assertEqual(result.threshold, 5)
+        self.assertEqual(result.positive_flags, [False, False, False, True])
+
 
 if __name__ == "__main__":
     unittest.main()
