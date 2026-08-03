@@ -1,5 +1,5 @@
 /*
-DRG relative-positive batch macro -- setup, pairing, and input snapshot only.
+DRG relative-positive batch macro -- snapshot-based relative-positive analysis.
 
 Expected pairing (same directory):
     L1-1.tif  <->  C4-L1-1_rois.zip
@@ -25,29 +25,48 @@ Manual acceptance checklist for this setup stage:
   3. Confirm that header-only CSV files exist before pairing starts.
   4. Confirm that matched TIFF/ZIP pairs are copied into input_snapshot/ with
      their source-relative directory layout preserved.
-  5. Confirm missing and ambiguous pairs receive manifest and summary status
-     rows.  Measurement/classification is intentionally deferred.
+  5. For each matched snapshot, the macro uses the median of the raw-intensity
+     distribution's lowest 10% of target-channel pixels as background. It measures
+     every imported Cellpose ROI with getRawStatistics, then calls positives using strict corrected_mean >
+     median + k * unscaled MAD (among ROIs at or above the minimum area).
+  6. Confirm missing/ambiguous files receive summary status rows; source TIFFs
+     and ROI ZIPs remain unchanged.
 */
 
-macro "DRG Relative Positive - Batch Setup and Snapshot" {
-    root = getDirectory("Select root folder containing TIFF images and Cellpose ROI ZIPs");
-    if (root == "") exit("No root folder was selected.");
+macro "DRG Relative Positive - Batch" {
+    argument = getArgument();
+    if (argument != "") {
+        // Unattended form: root|targetChannel|segmentationChannel|roiSuffix|k|minAreaPixels
+        values = split(argument, "|");
+        if (values.length != 6)
+            exit("Expected arguments: root|targetChannel|segmentationChannel|roiSuffix|k|minAreaPixels");
+        root = values[0];
+        targetChannel = parseFloat(values[1]);
+        segmentationChannel = parseFloat(values[2]);
+        roiSuffix = values[3];
+        k = parseFloat(values[4]);
+        minAreaPixels = parseFloat(values[5]);
+    } else {
+        root = getDirectory("Select root folder containing TIFF images and Cellpose ROI ZIPs");
+        if (root == "") exit("No root folder was selected.");
+
+        Dialog.create("Relative-positive batch parameters");
+        Dialog.addNumber("Target channel (measurement; used later):", 2, 0);
+        Dialog.addNumber("Segmentation channel (ROI ZIP C# prefix):", 4, 0);
+        Dialog.addString("ROI ZIP suffix:", "_rois.zip", 20);
+        Dialog.addNumber("k (median + k * MAD; used later):", 3, 2);
+        Dialog.addNumber("Minimum ROI area in pixels (used later):", 0, 0);
+        Dialog.show();
+
+        targetChannel = Dialog.getNumber();
+        segmentationChannel = Dialog.getNumber();
+        roiSuffix = Dialog.getString();
+        k = Dialog.getNumber();
+        minAreaPixels = Dialog.getNumber();
+    }
+
+    if (root == "") exit("Root folder cannot be empty.");
     root = ensureTrailingSeparator(root);
-
-    Dialog.create("Relative-positive batch parameters");
-    Dialog.addNumber("Target channel (measurement; used later):", 2, 0);
-    Dialog.addNumber("Segmentation channel (ROI ZIP C# prefix):", 4, 0);
-    Dialog.addString("ROI ZIP suffix:", "_rois.zip", 20);
-    Dialog.addNumber("k (median + k * MAD; used later):", 3, 2);
-    Dialog.addNumber("Minimum ROI area in pixels (used later):", 0, 0);
-    Dialog.show();
-
-    targetChannel = Dialog.getNumber();
-    segmentationChannel = Dialog.getNumber();
-    roiSuffix = Dialog.getString();
-    k = Dialog.getNumber();
-    minAreaPixels = Dialog.getNumber();
-
     if (targetChannel < 1 || floor(targetChannel) != targetChannel)
         exit("Target channel must be a positive whole number.");
     if (segmentationChannel < 1 || floor(segmentationChannel) != segmentationChannel)
@@ -67,26 +86,28 @@ macro "DRG Relative Positive - Batch Setup and Snapshot" {
     File.makeDirectory(runFolder);
     snapshotRoot = runFolder + "input_snapshot/";
     File.makeDirectory(snapshotRoot);
+    overlayRoot = runFolder + "overlays_and_positive_rois/";
+    File.makeDirectory(overlayRoot);
 
     summaryCsv = runFolder + "per_image_summary.csv";
     perRoiCsv = runFolder + "per_roi.csv";
     manifestCsv = runFolder + "pairing_manifest.csv";
-    File.saveString("image_name,status,roi_zip,source_tiff,snapshot_tiff,snapshot_roi_zip,target_channel,segmentation_channel,k,min_area_pixels\n", summaryCsv);
-    File.saveString("image_name,roi_index,roi_name,area_pixels,raw_mean,background_mean,corrected_mean,included_in_threshold,exclusion_reason,image_threshold,positive\n", perRoiCsv);
+    File.saveString("image_name,status,roi_zip,source_tiff,snapshot_tiff,snapshot_roi_zip,target_channel,segmentation_channel,k,min_area_pixels,background_method,background_mean,accepted_roi_count,median_corrected_mean,mad_unscaled,image_threshold,positive_roi_count,detail\n", summaryCsv);
+    File.saveString("image_name,status,roi_zip,source_tiff,snapshot_tiff,snapshot_roi_zip,roi_index,roi_name,area_pixels,raw_mean,background_method,background_mean,corrected_mean,included_in_threshold,exclusion_reason,image_threshold,positive\n", perRoiCsv);
     File.saveString("status,source_folder,roi_zip,raw_base,source_tiff,snapshot_roi_zip,snapshot_tiff,detail\n", manifestCsv);
 
-    // Results and ROI Manager are reset for every candidate by resetState().
-    // This phase does not open images or import ROIs, so source pixels stay untouched.
+    // Results and ROI Manager are reset for every candidate. Measurement opens
+    // copied snapshots only, so source pixels and source ROI ZIPs stay untouched.
     roiPrefix = "C" + segmentationChannel + "-";
     scanFolderForPairs(root, snapshotRoot, roiPrefix, roiSuffix, targetChannel,
-        segmentationChannel, k, minAreaPixels, summaryCsv, manifestCsv);
+        segmentationChannel, k, minAreaPixels, summaryCsv, perRoiCsv, manifestCsv, overlayRoot);
 
     resetState();
     print("Relative-positive setup complete. Snapshot and CSV files: " + runFolder);
 }
 
 function scanFolderForPairs(sourceFolder, snapshotFolder, roiPrefix, roiSuffix,
-    targetChannel, segmentationChannel, k, minAreaPixels, summaryCsv, manifestCsv) {
+    targetChannel, segmentationChannel, k, minAreaPixels, summaryCsv, perRoiCsv, manifestCsv, overlayRoot) {
     sourceFolder = ensureTrailingSeparator(sourceFolder);
     snapshotFolder = ensureTrailingSeparator(snapshotFolder);
     entries = getFileList(sourceFolder);
@@ -100,7 +121,7 @@ function scanFolderForPairs(sourceFolder, snapshotFolder, roiPrefix, roiSuffix,
         childSnapshot = snapshotFolder + entry;
         File.makeDirectory(childSnapshot);
         scanFolderForPairs(sourcePath, childSnapshot, roiPrefix, roiSuffix,
-            targetChannel, segmentationChannel, k, minAreaPixels, summaryCsv, manifestCsv);
+            targetChannel, segmentationChannel, k, minAreaPixels, summaryCsv, perRoiCsv, manifestCsv, overlayRoot);
     }
 
     for (i = 0; i < entries.length; i++) {
@@ -140,9 +161,9 @@ function scanFolderForPairs(sourceFolder, snapshotFolder, roiPrefix, roiSuffix,
             if (roiCopied && tiffCopied) {
                 appendManifest(manifestCsv, "matched", sourceFolder, roiName, rawBase,
                     sourceTiffPath, snapshotRoiPath, snapshotTiffPath, "snapshot created");
-                appendSummary(summaryCsv, rawBase, "matched_snapshot_pending", roiName,
-                    sourceTiffPath, snapshotTiffPath, snapshotRoiPath,
-                    targetChannel, segmentationChannel, k, minAreaPixels);
+                processSnapshotPair(snapshotTiffPath, snapshotRoiPath, rawBase, roiName,
+                    sourceTiffPath, targetChannel, segmentationChannel, k, minAreaPixels,
+                    summaryCsv, perRoiCsv, overlayRoot);
             } else {
                 appendManifest(manifestCsv, "snapshot_copy_failed", sourceFolder, roiName, rawBase,
                     sourceTiffPath, snapshotRoiPath, snapshotTiffPath,
@@ -257,12 +278,219 @@ function resetState() {
     roiManager("Reset");
 }
 
-function appendSummary(path, imageName, status, roiZip, sourceTiff, snapshotTiff,
-    snapshotRoiZip, targetChannel, segmentationChannel, k, minAreaPixels) {
+// Opens only the copied snapshot files. Source TIFFs and ROI ZIPs are never
+// opened for editing or written by this macro.
+function processSnapshotPair(snapshotTiffPath, snapshotRoiPath, imageName, roiZip,
+    sourceTiffPath, targetChannel, segmentationChannel, k, minAreaPixels,
+    summaryCsv, perRoiCsv, overlayRoot) {
+    resetState();
+    open(snapshotTiffPath);
+    if (nImages == 0) {
+        appendMeasuredSummary(summaryCsv, imageName, "open_failed", roiZip, sourceTiffPath,
+            snapshotTiffPath, snapshotRoiPath, targetChannel, segmentationChannel, k,
+            minAreaPixels, "", "", 0, "", "", "", 0, "snapshot TIFF could not be opened");
+        resetState();
+        return;
+    }
+
+    imageTitle = getTitle();
+    getDimensions(imageWidth, imageHeight, channelCount, sliceCount, frameCount);
+    if (sliceCount > 1 || frameCount > 1) {
+        appendMeasuredSummary(summaryCsv, imageName, "unsupported_zt_dimensions", roiZip,
+            sourceTiffPath, snapshotTiffPath, snapshotRoiPath, targetChannel,
+            segmentationChannel, k, minAreaPixels, "", "", 0, "", "", "", 0,
+            "only single-Z, single-timepoint images are supported");
+        close();
+        resetState();
+        return;
+    }
+    if (targetChannel > channelCount) {
+        appendMeasuredSummary(summaryCsv, imageName, "target_channel_unavailable", roiZip,
+            sourceTiffPath, snapshotTiffPath, snapshotRoiPath, targetChannel,
+            segmentationChannel, k, minAreaPixels, "", "", 0, "", "", "", 0,
+            "target channel exceeds the TIFF channel count");
+        close();
+        resetState();
+        return;
+    }
+
+    Stack.setChannel(targetChannel);
+    roiManager("Open", snapshotRoiPath);
+    roiCount = roiManager("count");
+    if (roiCount == 0) {
+        appendMeasuredSummary(summaryCsv, imageName, "empty_roi_zip", roiZip, sourceTiffPath,
+            snapshotTiffPath, snapshotRoiPath, targetChannel, segmentationChannel, k,
+            minAreaPixels, "", "", 0, "", "", "", 0,
+            "snapshot ROI ZIP contains no ROIs");
+        close();
+        resetState();
+        return;
+    }
+
+    run("Select None");
+    backgroundMethod = "lowest10pct_median";
+    backgroundMean = lowestTenPercentMedian();
+
+    areas = newArray(roiCount);
+    rawMeans = newArray(roiCount);
+    correctedMeans = newArray(roiCount);
+    included = newArray(roiCount);
+    roiNames = newArray(roiCount);
+    acceptedValues = newArray(roiCount);
+    acceptedCount = 0;
+    for (i = 0; i < roiCount; i++) {
+        roiManager("Select", i);
+        getRawStatistics(roiPixels, rawMean, roiMin, roiMax, roiStd);
+        areas[i] = roiPixels;
+        rawMeans[i] = rawMean;
+        correctedMeans[i] = rawMean - backgroundMean;
+        roiNames[i] = RoiManager.getName(i);
+        if (roiPixels >= minAreaPixels) {
+            included[i] = 1;
+            acceptedValues[acceptedCount] = correctedMeans[i];
+            acceptedCount++;
+        } else {
+            included[i] = 0;
+        }
+    }
+
+    if (acceptedCount == 0) {
+        for (i = 0; i < roiCount; i++)
+            appendPerRoi(perRoiCsv, imageName, "no_accepted_rois", roiZip, sourceTiffPath,
+                snapshotTiffPath, snapshotRoiPath, i + 1, roiNames[i], areas[i],
+                rawMeans[i], backgroundMethod, backgroundMean, correctedMeans[i], included[i], "below_min_area", "", 0);
+        appendMeasuredSummary(summaryCsv, imageName, "no_accepted_rois", roiZip, sourceTiffPath,
+            snapshotTiffPath, snapshotRoiPath, targetChannel, segmentationChannel, k,
+            minAreaPixels, backgroundMethod, backgroundMean, 0, "", "", "", 0,
+            "all ROIs were smaller than the minimum area");
+        savePositiveOverlay(overlayRoot, imageName, imageTitle, targetChannel, "", 0);
+        close();
+        resetState();
+        return;
+    }
+
+    acceptedTrimmed = newArray(acceptedCount);
+    for (i = 0; i < acceptedCount; i++) acceptedTrimmed[i] = acceptedValues[i];
+    center = medianOf(acceptedTrimmed);
+    deviations = newArray(acceptedCount);
+    for (i = 0; i < acceptedCount; i++) deviations[i] = abs(acceptedTrimmed[i] - center);
+    mad = medianOf(deviations);
+    threshold = center + k * mad;
+    status = "ok";
+    if (mad == 0) status = "zero_mad";
+
+    positiveIndices = newArray(roiCount);
+    positiveCount = 0;
+    for (i = 0; i < roiCount; i++) {
+        positive = included[i] && correctedMeans[i] > threshold;
+        exclusionReason = "";
+        if (!included[i]) exclusionReason = "below_min_area";
+        appendPerRoi(perRoiCsv, imageName, status, roiZip, sourceTiffPath,
+            snapshotTiffPath, snapshotRoiPath, i + 1, roiNames[i], areas[i], rawMeans[i],
+            backgroundMethod, backgroundMean, correctedMeans[i], included[i], exclusionReason, threshold, positive);
+        if (positive) {
+            positiveIndices[positiveCount] = i;
+            positiveCount++;
+        }
+    }
+
+    positiveZipPath = "";
+    if (positiveCount > 0) {
+        positiveZipPath = overlayRoot + imageName + "_positive_rois.zip";
+        roiManager("Deselect");
+        roiManager("Select", trimIndices(positiveIndices, positiveCount));
+        roiManager("Save", positiveZipPath);
+    }
+    savePositiveOverlay(overlayRoot, imageName, imageTitle, targetChannel, positiveZipPath, positiveCount);
+    appendMeasuredSummary(summaryCsv, imageName, status, roiZip, sourceTiffPath,
+        snapshotTiffPath, snapshotRoiPath, targetChannel, segmentationChannel, k, minAreaPixels,
+        backgroundMethod, backgroundMean, acceptedCount, center, mad, threshold, positiveCount,
+        "positive_roi_zip=" + positiveZipPath);
+    close();
+    resetState();
+}
+
+function lowestTenPercentMedian() {
+    bins = 256;
+    if (bitDepth() == 16) bins = 65536;
+    getHistogram(histogramValues, histogramCounts, bins);
+    totalPixels = 0;
+    for (i = 0; i < histogramCounts.length; i++) totalPixels += histogramCounts[i];
+    lowestCount = ceil(totalPixels * 0.10);
+    if (lowestCount < 1) lowestCount = 1;
+    lowRank = floor((lowestCount + 1) / 2);
+    highRank = ceil((lowestCount + 1) / 2);
+    return (histogramValueAtRank(histogramValues, histogramCounts, lowRank) +
+        histogramValueAtRank(histogramValues, histogramCounts, highRank)) / 2;
+}
+
+function histogramValueAtRank(values, counts, rank) {
+    accumulated = 0;
+    for (i = 0; i < counts.length; i++) {
+        accumulated += counts[i];
+        if (accumulated >= rank) return values[i];
+    }
+    return values[values.length - 1];
+}
+
+function medianOf(values) {
+    Array.sort(values);
+    count = values.length;
+    middle = floor(count / 2);
+    if (count % 2 == 1) return values[middle];
+    return (values[middle - 1] + values[middle]) / 2;
+}
+
+function trimIndices(indices, count) {
+    trimmed = newArray(count);
+    for (i = 0; i < count; i++) trimmed[i] = indices[i];
+    return trimmed;
+}
+
+function savePositiveOverlay(overlayRoot, imageName, sourceImageTitle, targetChannel, positiveZipPath, positiveCount) {
+    selectWindow(sourceImageTitle);
+    Stack.setChannel(targetChannel);
+    run("Select None");
+    overlayTitle = "relative_positive_overlay_" + getTime();
+    run("Duplicate...", "title=[" + overlayTitle + "]");
+    roiManager("Reset");
+    if (positiveCount > 0) {
+        roiManager("Open", positiveZipPath);
+        run("Colors...", "foreground=cyan background=black selection=cyan");
+        roiManager("Show All without labels");
+    }
+    run("Flatten");
+    saveAs("Tiff", overlayRoot + imageName + "_positive_overlay.tif");
+    close();
+    selectWindow(sourceImageTitle);
+}
+
+function appendPerRoi(path, imageName, status, roiZip, sourceTiff, snapshotTiff, snapshotRoiZip,
+    roiIndex, roiName, areaPixels, rawMean,
+    backgroundMethod, backgroundMean, correctedMean, included, exclusionReason, threshold, positive) {
+    row = csv(imageName) + "," + csv(status) + "," + csv(roiZip) + "," + csv(sourceTiff) + "," +
+        csv(snapshotTiff) + "," + csv(snapshotRoiZip) + "," + roiIndex + "," + csv(roiName) + "," +
+        areaPixels + "," + rawMean + "," + csv(backgroundMethod) + "," + backgroundMean + "," + correctedMean + "," +
+        included + "," + csv(exclusionReason) + "," + threshold + "," + positive + "\n";
+    File.append(row, path);
+}
+
+function appendMeasuredSummary(path, imageName, status, roiZip, sourceTiff, snapshotTiff,
+    snapshotRoiZip, targetChannel, segmentationChannel, k, minAreaPixels, backgroundMethod,
+    backgroundMean, acceptedCount, center, mad, threshold, positiveCount, detail) {
     row = csv(imageName) + "," + csv(status) + "," + csv(roiZip) + "," +
         csv(sourceTiff) + "," + csv(snapshotTiff) + "," + csv(snapshotRoiZip) + "," +
-        targetChannel + "," + segmentationChannel + "," + k + "," + minAreaPixels + "\n";
+        targetChannel + "," + segmentationChannel + "," + k + "," + minAreaPixels + "," +
+        csv(backgroundMethod) + "," + backgroundMean + "," + acceptedCount + "," + center + "," + mad + "," + threshold +
+        "," + positiveCount + "," + csv(detail) + "\n";
     File.append(row, path);
+}
+
+function appendSummary(path, imageName, status, roiZip, sourceTiff, snapshotTiff,
+    snapshotRoiZip, targetChannel, segmentationChannel, k, minAreaPixels) {
+    appendMeasuredSummary(path, imageName, status, roiZip, sourceTiff, snapshotTiff,
+        snapshotRoiZip, targetChannel, segmentationChannel, k, minAreaPixels, "", "", 0,
+        "", "", "", 0, "");
 }
 
 function appendManifest(path, status, sourceFolder, roiZip, rawBase, sourceTiff,
