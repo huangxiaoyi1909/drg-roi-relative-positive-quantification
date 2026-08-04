@@ -2,3 +2,11 @@
 output_relative_positive/
 __pycache__/
 .pytest_cache/
+docs/superpowers/plans/
+headless-empty-smoke-test/
+headless_probe.ijm
+headless_probe_output.txt
+fiji-stdout.txt
+fiji-stderr.txt
+probe-out.txt
+probe-err.txt

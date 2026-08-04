@@ -6,14 +6,14 @@ Provide a reproducible Fiji/ImageJ workflow for estimating the proportion of rel
 
 ## Scope: version 1
 
-The workflow accepts a folder where each multi-channel TIFF is paired with a Cellpose ROI ZIP using the convention:
+The workflow accepts a root folder where each multi-channel TIFF is paired with a Cellpose ROI ZIP using the convention:
 
 ```text
-sample.tif
-sample_roi.zip
+L1-1.tif
+C4-L1-1_rois.zip
 ```
 
-The user supplies one target-channel number before the batch begins (for example, `2` for C2). V1 accepts single-plane images and multi-channel images with exactly one Z slice and one time point. It must reject images with more than one Z slice or time point rather than silently choosing a plane or projection. For each matched pair, the macro asks the user to draw one cell-free background region on the target channel. It then measures every imported Cellpose ROI and applies one identical decision rule:
+The ROI ZIP prefix identifies the segmentation channel (`C4-` in this example); it is not the channel used for positivity measurement. The user supplies one target-channel number before the batch begins (for example, `2` for WGA in C2). V1 accepts single-plane images and multi-channel images with exactly one Z slice and one time point. It must reject images with more than one Z slice or time point rather than silently choosing a plane or projection. For each matched pair, the macro asks the user to draw one cell-free background region on the target channel. It then measures every imported Cellpose ROI and applies one identical decision rule:
 
 ```text
 corrected_mean = roi_mean - image_background_mean
@@ -27,7 +27,7 @@ positive = corrected_mean > positive_threshold
 
 - Input images: `.tif` or `.tiff`, including multi-channel TIFF hyperstacks.
 - ROI input: ImageJ ROI Manager ZIP files exported from Cellpose. V1 does not read Cellpose outline text files.
-- Pairing: same directory, base image name plus the configurable default suffix `_roi.zip`.
+- Pairing: recursively scan subdirectories. For `sample.tif`, locate a ZIP in the same directory matching `C<segmentationChannel>-sample_rois.zip`; the segmentation-channel number is a run parameter. The default ZIP suffix is `_rois.zip`.
 - Quantification image: raw target-channel pixel values only. The macro uses Fiji's `getRawStatistics` for ROI/background mean values and `nPixels` for the `area >= minAreaPixels` filter, so image calibration cannot change either quantity. It must not apply contrast normalization, LUT changes, blur, thresholding, or other signal-changing operations before measurement.
 - Background: one manually drawn, cell-free area per image. Its raw mean is subtracted from every ROI measurement in that image. The macro accepts only an area selection, rejects point/line/empty selections, and measures it directly without adding it to ROI Manager.
 - Area filter: `area >= minAreaPixels` using pixel squared, regardless of image calibration. The default minimum is `0` so every Cellpose ROI is accepted. Excluded ROIs remain in `per_roi.csv` with `included_in_threshold=0`, `positive=0`, and `exclusion_reason=below_min_area`; they do not affect median, MAD, threshold, numerator, or denominator.
