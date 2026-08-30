@@ -73,8 +73,9 @@ ascending original C3 ROI index order.
 Read the original TIFF only to establish the raster canvas.  It must have a
 single `CYX` series; the final two dimensions define the YX canvas.  A different
 axis convention, Z stack, mismatched shape, unsupported composite ROI, empty
-ROI, or ROI entirely outside the canvas fails closed for that image and is
-written to the audit.
+ROI, or any ROI coordinate outside the canvas fails closed for that image and
+is written to the audit.  Partial clipping is never allowed, so a denominator
+cannot change silently at the 80% boundary.
 
 Rasterize standard polygon/freehand ROI coordinates onto that full YX canvas
 with the pinned `skimage.draw.polygon(y_coordinates, x_coordinates, shape=YX)`
@@ -125,6 +126,15 @@ channel-based naming convention:
 
 ```text
 <output-root>/<relative-source-directory>/C3-<base>_colocalized_positive_rois.zip
+```
+
+`relative-source-directory` is calculated as
+`source_roi_zip.parent.relative_to(canonical_input_root)`; a source outside the
+canonical input root is invalid.  Each overlay is written alongside its
+per-image output with an explicit other-channel label:
+
+```text
+<output-root>/<relative-source-directory>/C3-<base>_C4_colocalization_review_overlay.png
 ```
 
 No TIFF or source ROI ZIP is modified.
