@@ -7,6 +7,7 @@ import json
 import zipfile
 from pathlib import Path
 
+import numpy as np
 import pandas as pd
 
 
@@ -101,3 +102,65 @@ def export_entries(source_zip: Path, target_zip: Path, indices: list[int]) -> No
         with zipfile.ZipFile(target_zip, "w", compression=zipfile.ZIP_DEFLATED) as target:
             for index in sorted(set(indices)):
                 target.writestr(names[index], source.read(names[index]))
+
+
+def qualifies(c3_coverage: float, other_coverage: float, threshold: float = 0.80) -> bool:
+    """Return true only for reciprocal coverage strictly above the threshold."""
+    return c3_coverage > threshold and other_coverage > threshold
+
+
+def pair_metric(
+    c3_mask: np.ndarray,
+    other_mask: np.ndarray,
+    c3_index: int,
+    other_index: int,
+) -> dict[str, int | float] | None:
+    """Calculate pixel overlap for one C3-positive and one other ROI."""
+    if c3_mask.shape != other_mask.shape:
+        raise ValueError("roi_mask_shape_mismatch")
+    c3_area = int(c3_mask.sum())
+    other_area = int(other_mask.sum())
+    if not c3_area or not other_area:
+        raise ValueError("empty_roi_mask")
+    intersection = int(np.logical_and(c3_mask, other_mask).sum())
+    if not intersection:
+        return None
+    union = int(np.logical_or(c3_mask, other_mask).sum())
+    return {
+        "c3_original_roi_index": c3_index,
+        "other_original_roi_index": other_index,
+        "c3_area_pixels": c3_area,
+        "other_area_pixels": other_area,
+        "intersection_pixels": intersection,
+        "union_pixels": union,
+        "c3_coverage": intersection / c3_area,
+        "other_coverage": intersection / other_area,
+        "iou": intersection / union,
+    }
+
+
+def assign_pairs(metrics: list[dict[str, int | float]], threshold: float = 0.80) -> list[dict[str, int | float]]:
+    """Choose deterministic one-to-one matches from qualifying ROI pairs."""
+    qualified = [
+        metric
+        for metric in metrics
+        if qualifies(float(metric["c3_coverage"]), float(metric["other_coverage"]), threshold)
+    ]
+    qualified.sort(
+        key=lambda metric: (
+            -min(float(metric["c3_coverage"]), float(metric["other_coverage"])),
+            -float(metric["iou"]),
+            int(metric["c3_original_roi_index"]),
+            int(metric["other_original_roi_index"]),
+        )
+    )
+    used_c3, used_other, assignments = set(), set(), []
+    for metric in qualified:
+        c3_index = int(metric["c3_original_roi_index"])
+        other_index = int(metric["other_original_roi_index"])
+        if c3_index in used_c3 or other_index in used_other:
+            continue
+        used_c3.add(c3_index)
+        used_other.add(other_index)
+        assignments.append(metric)
+    return assignments
