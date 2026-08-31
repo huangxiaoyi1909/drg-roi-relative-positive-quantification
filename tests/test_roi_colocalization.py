@@ -6,11 +6,13 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 import pytest
+import tifffile
+from roifile import ImagejRoi, roiread, roiwrite
 
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 
-from roi_colocalization import assign_pairs, export_entries, load_c3_run, pair_metric, qualifies, selected_c3_indices
+from roi_colocalization import assign_pairs, export_entries, load_c3_run, pair_metric, qualifies, run_colocalization, selected_c3_indices
 
 
 def c3_rows(source_zip: Path) -> pd.DataFrame:
@@ -110,3 +112,104 @@ def test_assignment_is_one_to_one_and_breaks_exact_ties_by_c3_then_other_index()
     assignments = assign_pairs(pairs)
 
     assert [(row["c3_original_roi_index"], row["other_original_roi_index"]) for row in assignments] == [(0, 0), (1, 1)]
+
+
+def write_polygon_zip(path: Path, polygons: list[list[tuple[int, int]]]) -> None:
+    roiwrite(path, [ImagejRoi.frompoints(np.asarray(points), name=f"roi-{index}") for index, points in enumerate(polygons)])
+
+
+def write_cyx_tiff(path: Path, shape=(4, 10, 10), axes="CYX") -> None:
+    tifffile.imwrite(path, np.zeros(shape, dtype=np.uint16), metadata={"axes": axes}, photometric="minisblack")
+
+
+def test_cli_exports_index_preserving_zips_and_complete_tables(tmp_path):
+    input_root = tmp_path / "input"
+    sample = input_root / "sample"
+    sample.mkdir(parents=True)
+    image = sample / "sample.tif"
+    source_zip = sample / "sample_rois.zip"
+    other_zip = sample / "C4-sample_rois.zip"
+    write_cyx_tiff(image)
+    write_polygon_zip(source_zip, [[(1, 1), (3, 1), (3, 3), (1, 3)], [(5, 1), (7, 1), (7, 3), (5, 3)], [(1, 5), (3, 5), (3, 7), (1, 7)]])
+    write_polygon_zip(other_zip, [[(1, 1), (3, 1), (3, 3), (1, 3)]])
+    c3_run = tmp_path / "c3_run"
+    c3_run.mkdir()
+    pd.DataFrame(
+        [
+            {"source_roi_zip": str(source_zip), "roi_index": 0, "included_in_threshold": True, "positive_relative": True},
+            {"source_roi_zip": str(source_zip), "roi_index": 1, "included_in_threshold": True, "positive_relative": False},
+            {"source_roi_zip": str(source_zip), "roi_index": 2, "included_in_threshold": True, "positive_relative": True},
+        ]
+    ).to_csv(c3_run / "per_roi_c3_relative_positivity.csv", index=False)
+    (c3_run / "run_metadata.json").write_text(json.dumps({"target_channel": "C3"}), encoding="utf-8")
+
+    result = run_colocalization(
+        input_root=input_root,
+        c3_results_csv=c3_run / "per_roi_c3_relative_positivity.csv",
+        other_roi_template="C4-{base}_rois.zip",
+        other_channel="C4",
+        output_root=tmp_path / "output",
+    )
+
+    positive_zip = result / "sample" / "C3-sample_positive_rois.zip"
+    coloc_zip = result / "sample" / "C3-sample_colocalized_positive_rois.zip"
+    assert len(roiread(positive_zip)) == 2
+    assert len(roiread(coloc_zip)) == 1
+    required = {
+        "source_roi_zip", "source_tiff", "c3_original_roi_index",
+        "other_original_roi_index", "c3_coverage", "other_coverage", "iou",
+    }
+    assert required <= set(pd.read_csv(result / "colocalization_pair_metrics.csv").columns)
+    assert required <= set(pd.read_csv(result / "colocalization_assignments.csv").columns)
+    assert {"c3_positive_roi_count", "c3_colocalized_roi_count", "other_roi_count"} <= set(pd.read_csv(result / "colocalization_image_summary.csv").columns)
+    assert {"c3_original_roi_index", "c3_positive_exported_roi_index", "other_original_roi_index"} <= set(pd.read_csv(result / "colocalization_manifest.csv").columns)
+
+
+def test_cli_audits_missing_other_zip_without_assignments(tmp_path):
+    input_root = tmp_path / "input"
+    sample = input_root / "sample"
+    sample.mkdir(parents=True)
+    source_zip = sample / "sample_rois.zip"
+    write_cyx_tiff(sample / "sample.tif")
+    write_polygon_zip(source_zip, [[(1, 1), (3, 1), (3, 3), (1, 3)]])
+    c3_run = tmp_path / "c3_run"
+    c3_run.mkdir()
+    pd.DataFrame([{"source_roi_zip": str(source_zip), "roi_index": 0, "included_in_threshold": True, "positive_relative": True}]).to_csv(c3_run / "per_roi_c3_relative_positivity.csv", index=False)
+    (c3_run / "run_metadata.json").write_text("{}", encoding="utf-8")
+
+    result = run_colocalization(input_root=input_root, c3_results_csv=c3_run / "per_roi_c3_relative_positivity.csv", other_roi_template="C4-{base}_rois.zip", other_channel="C4", output_root=tmp_path / "output")
+
+    summary = pd.read_csv(result / "colocalization_image_summary.csv")
+    assert summary.loc[0, "status"] == "missing_other_roi_zip"
+    assert summary.loc[0, "c3_colocalized_roi_count"] == 0
+    assert pd.read_csv(result / "colocalization_assignments.csv").empty
+
+
+@pytest.mark.parametrize(
+    "case, axes, polygon_points, expected_detail",
+    [
+        ("noncyx", "YX", [(1, 1), (3, 1), (3, 3), (1, 3)], "unsupported_source_tiff_axes:YX"),
+        ("outside", "CYX", [(1, 1), (10, 1), (3, 3), (1, 3)], "roi_coordinate_outside_canvas"),
+    ],
+)
+def test_cli_fails_closed_for_invalid_source_geometry(tmp_path, case, axes, polygon_points, expected_detail):
+    input_root = tmp_path / "input"
+    sample = input_root / case
+    sample.mkdir(parents=True)
+    source_zip = sample / f"{case}_rois.zip"
+    if axes == "CYX":
+        write_cyx_tiff(sample / f"{case}.tif")
+    else:
+        write_cyx_tiff(sample / f"{case}.tif", shape=(10, 10), axes=axes)
+    write_polygon_zip(source_zip, [polygon_points])
+    write_polygon_zip(sample / f"C4-{case}_rois.zip", [[(1, 1), (3, 1), (3, 3), (1, 3)]])
+    c3_run = tmp_path / "c3_run"
+    c3_run.mkdir()
+    pd.DataFrame([{"source_roi_zip": str(source_zip), "roi_index": 0, "included_in_threshold": True, "positive_relative": True}]).to_csv(c3_run / "per_roi_c3_relative_positivity.csv", index=False)
+    (c3_run / "run_metadata.json").write_text("{}", encoding="utf-8")
+
+    result = run_colocalization(input_root=input_root, c3_results_csv=c3_run / "per_roi_c3_relative_positivity.csv", other_roi_template="C4-{base}_rois.zip", other_channel="C4", output_root=tmp_path / "output")
+
+    audit = pd.read_csv(result / "colocalization_audit.csv")
+    assert audit.loc[0, "status"] == "invalid_input"
+    assert expected_detail in audit.loc[0, "detail"]
